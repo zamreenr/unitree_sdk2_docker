@@ -30,6 +30,7 @@ Similar to the main SDK container:
 - Download `git clone https://github.com/unitreerobotics/unitree_mujoco.git` into this directory
 - Build the image: `docker compose build mujoco`
     - The SDK image must have been built before
+- The MuJoCo Docker image applies the tracked Go2 pool-table placement customization during the build.
 - Enable the docker start script: `chmod +x start_mujoco`
 - Run the service: `./start_mujoco`
 

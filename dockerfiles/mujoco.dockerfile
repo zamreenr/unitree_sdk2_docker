@@ -11,6 +11,8 @@ RUN pip3 install mujoco pygame uv
 # mujoco_lidar is the cpu build, see https://github.com/discoverse-dev/MuJoCo-LiDAR/blob/main/docs/en/INSTALLATION.md for GPU acceleration
 WORKDIR /app
 COPY unitree_mujoco/ ./unitree_mujoco
+COPY dockerfiles/apply_go2_pool_table.py /tmp/apply_go2_pool_table.py
+RUN python3 /tmp/apply_go2_pool_table.py /app/unitree_mujoco/unitree_robots/go2/scene.xml
 
 RUN git clone https://github.com/discoverse-dev/MuJoCo-LiDAR.git
 #COPY MuJoCo-LiDAR/ ./MuJoCo-LiDAR
