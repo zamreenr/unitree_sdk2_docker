@@ -1,73 +1,63 @@
-"""Walk the ADL round trip from the floor plan: in through the door, past the
-pool table, around the stairs platform, through the 1.2 m gap and back to the door.
+"""Walk the planned ADL round trip and return to the starting position.
+
+The route itself is computed by plan_route.py from the simulation scene and stored
+in adl_route.json: it keeps the robot in the middle of every corridor and gap, at
+least MIN_CLEARANCE away from walls, pillars, the pool table, the stairs and the
+benches. This script only follows that line.
 
 Start the simulator first, then run this file in a second terminal:
     python3 code/adl_path.py
 
-How it works: the robot walks from waypoint to waypoint. Ten times per second it
-reads where it is (position + heading), turns towards the next waypoint and walks
-forward. A waypoint counts as reached when the robot is closer than REACHED_RADIUS.
-Speed changes are made gradually, because the walking controller can stumble when
-the commanded speed jumps.
+After changing the environment or the checkpoints, plan the route again first:
+    python3 code/plan_route.py
+
+How it works: ten times per second the robot reads where it is, finds the nearest
+point on the planned line and steers towards a point LOOKAHEAD metres further
+along it ("pure pursuit"). It slows down in curves and when it drifts off the line,
+and stops if it is ever more than MAX_DEVIATION away from it. At the end it walks
+back onto its start position and turns to the heading it started with.
 """
 from isem_go2_interface import Go2
 from unitree_sdk2py.core.channel import ChannelFactoryInitialize
 from isem_go2_interface.OnnxController import quat_to_rot_matrix
 from time import sleep, time
 from types import SimpleNamespace
+import json
 import math
+import os
 import numpy as np
 
-# ---------------------------------------------------------------------------
-# The path. Room coordinates in metres (same as the Inventor/USD model):
-#   origin = middle of the door opening, on the inner face of the door wall
-#   x = into the room, y = to the left when looking in through the door
-# Change, add or remove lines here to test a different path.
-# ---------------------------------------------------------------------------
-WAYPOINTS = [
-    (0.80,  0.50),   # in through the door
-    (1.35,  1.90),   # turn left, towards the lane between pillars and pool table
-    (1.35,  4.40),   # along the pool table (table edge is at x = 2.07)
-    (1.90,  5.70),   # past the end of the pool table
-    (2.60,  6.60),   # move over to the middle lane
-    (2.60, 11.00),   # long straight, stairs platform on the right
-    (3.00, 14.20),
-    (4.20, 15.30),   # start of the U-turn at the far end of the room
-    (5.80, 15.40),
-    (7.20, 14.60),   # end of the U-turn
-    (7.20, 12.50),   # way back, between stairs platform and the far wall pillars
-    (7.20,  9.00),
-    (7.08,  7.62),   # line up in front of the 1.2 m gap
-    (6.40,  6.63),   # middle of the gap (stairs platform corner / seating block corner)
-    (5.75,  5.60),   # out of the gap
-    (5.80,  2.80),   # along the seating block (position of the yellow item in the plan)
-    (5.80,  1.00),
-    (5.10, -0.30),   # turn back towards the door
-    (3.30, -0.75),
-    (0.50, -0.60),   # stop just inside the door
-]
+ROUTE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adl_route.json")
 
 # True for the MuJoCo simulation. It switches on a correction that the simulation needs
 # (see use_body_frame_velocity below). The correction has not been checked on the real robot.
 SIMULATION = True
 
-# Where the robot stands when the program starts (room coordinates) and where it looks.
-START_POSITION = (-0.10, 0.0)   # middle of the door opening
-START_HEADING = 0.0             # rad, 0 = looking into the room (+x)
-
-SPEED = 0.6             # m/s forward speed on straight parts (allowed maximum is 1.0)
+SPEED = 0.5             # m/s forward speed on straight parts (allowed maximum is 1.0)
+CURVE_SPEED = 0.25      # m/s forward speed in tight curves
 TURN_SPEED = 0.8        # rad/s maximum turning speed (allowed maximum is 1.0)
-TURN_GAIN = 1.5         # how strongly the robot steers towards the waypoint
+LOOKAHEAD = 0.6         # m, how far ahead on the line the robot aims; smaller follows tighter
 ACCELERATION = 0.5      # m/s^2, how fast the forward speed may change
 TURN_ACCELERATION = 2.0 # rad/s^2, how fast the turning speed may change
-REACHED_RADIUS = 0.30   # m, distance at which a waypoint counts as reached
-WAYPOINT_TIMEOUT = 60   # s, give up if one waypoint takes longer than this (robot is stuck)
+MAX_DEVIATION = 0.35    # m, stop if the robot is further than this from the planned line
+FINISH_RADIUS = 0.08    # m, how close to the start position the robot has to get at the end
+FINISH_HEADING = math.radians(5)   # how exactly it has to face the start direction at the end
+TIMEOUT = 300           # s, give up if the whole route takes longer than this
 STEP = 0.1              # s, time between two commands
 
 
 def wrap(angle):
     """Bring an angle into the range -pi..pi."""
     return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def clamp(value, limit):
+    return max(-limit, min(limit, value))
+
+
+def approach(current, wanted, max_change):
+    """Move current towards wanted, but by no more than max_change."""
+    return current + clamp(wanted - current, max_change)
 
 
 def use_body_frame_velocity(go2):
@@ -96,11 +86,6 @@ def fallen(go2):
     return 1 - 2 * (qx * qx + qy * qy) < 0.5
 
 
-def approach(current, wanted, max_change):
-    """Move current towards wanted, but by no more than max_change."""
-    return current + max(-max_change, min(max_change, wanted - current))
-
-
 def odometry(go2):
     """Position (x, y) and heading as the robot reports them, in its own frame."""
     x, y, _ = go2.get_position()
@@ -112,27 +97,64 @@ def odometry(go2):
 class RoomFrame:
     """Converts the robot's own position reading into room coordinates.
 
-    The robot is assumed to stand at START_POSITION with START_HEADING when this
-    object is created, so the path does not depend on where the robot's own
-    coordinate system has its origin.
+    The robot is assumed to stand at `start` facing `start_heading` when this object
+    is created, so the route does not depend on where the robot's own coordinate
+    system has its origin.
     """
 
-    def __init__(self, go2):
+    def __init__(self, go2, start, start_heading):
         self.go2 = go2
+        self.start = start
         self.x0, self.y0, heading0 = odometry(go2)
-        self.rotation = START_HEADING - heading0
+        self.rotation = start_heading - heading0
 
     def pose(self):
         x, y, heading = odometry(self.go2)
         dx, dy = x - self.x0, y - self.y0
         c, s = math.cos(self.rotation), math.sin(self.rotation)
-        return (START_POSITION[0] + c * dx - s * dy,
-                START_POSITION[1] + s * dx + c * dy,
+        return (self.start[0] + c * dx - s * dy,
+                self.start[1] + s * dx + c * dy,
                 wrap(heading + self.rotation))
 
 
+class Route:
+    """The planned line, with distances measured along it."""
+
+    def __init__(self, points):
+        self.points = np.array(points, float)
+        steps = np.linalg.norm(np.diff(self.points, axis=0), axis=1)
+        self.along = np.concatenate([[0.0], np.cumsum(steps)])
+        self.length = self.along[-1]
+
+    def point_at(self, s):
+        s = min(max(s, 0.0), self.length)
+        return np.array([np.interp(s, self.along, self.points[:, 0]),
+                         np.interp(s, self.along, self.points[:, 1])])
+
+    def project(self, position, s_last, window=1.5):
+        """Nearest point of the line to `position`, searched only a little behind and ahead
+        of s_last. This keeps the robot from jumping to another part of the loop where
+        the line passes close by (start and finish are at the same place)."""
+        best_s, best_d = s_last, math.inf
+        for i in range(len(self.points) - 1):
+            if self.along[i + 1] < s_last - 0.3 or self.along[i] > s_last + window:
+                continue
+            a, b = self.points[i], self.points[i + 1]
+            ab = b - a
+            t = np.clip(np.dot(position - a, ab) / max(np.dot(ab, ab), 1e-9), 0, 1)
+            d = np.linalg.norm(position - (a + t * ab))
+            if d < best_d:
+                best_s, best_d = self.along[i] + t * np.linalg.norm(ab), d
+        return max(best_s, s_last), best_d
+
+    def bend(self, s, distance=1.0):
+        """How much the line turns (rad) over the next `distance` metres."""
+        a, b, c = self.point_at(s), self.point_at(s + distance / 2), self.point_at(s + distance)
+        return abs(wrap(math.atan2(*(c - b)[::-1]) - math.atan2(*(b - a)[::-1])))
+
+
 class Walker:
-    """Walks to waypoints and remembers the last command so speed changes stay smooth."""
+    """Sends smooth speed commands and follows the route."""
 
     def __init__(self, go2, frame):
         self.go2 = go2
@@ -147,24 +169,58 @@ class Walker:
         self.go2.move(self.forward, 0, self.turn, 1, sync=False)   # keeps walking until the next command
         sleep(STEP)
 
-    def walk_to(self, target):
-        """Walk to one waypoint. Returns "reached", "timeout" or "fallen"."""
-        started = time()
-        while time() - started < WAYPOINT_TIMEOUT:
+    def follow(self, route, started):
+        """Follow the line to its end. Returns "done", "fallen", "off route" or "timeout"."""
+        s = 0.0
+        last_report = -1
+        while route.length - s > LOOKAHEAD / 2:
             if fallen(self.go2):
                 return "fallen"
+            if time() - started > TIMEOUT:
+                return "timeout"
             x, y, heading = self.frame.pose()
-            dx, dy = target[0] - x, target[1] - y
-            if math.hypot(dx, dy) < REACHED_RADIUS:
-                return "reached"
+            position = np.array([x, y])
+            s, deviation = route.project(position, s)
+            if deviation > MAX_DEVIATION:
+                print(f"Robot is {deviation:.2f} m off the planned line at ({x:.2f}, {y:.2f}).")
+                return "off route"
 
-            error = wrap(math.atan2(dy, dx) - heading)   # how far the waypoint is off to the side
-            turn = max(-TURN_SPEED, min(TURN_SPEED, TURN_GAIN * error))
-            # full speed when the waypoint is straight ahead, slower the more it is off to
-            # the side, no forward motion when it is beside or behind the robot
-            forward = SPEED * max(0.0, math.cos(error)) ** 2
-            self.command(forward, turn)
-        return "timeout"
+            target = route.point_at(s + LOOKAHEAD)
+            error = wrap(math.atan2(target[1] - y, target[0] - x) - heading)
+            # slower in curves, when the robot does not face the line, and when it drifts off it
+            curve = min(1.0, route.bend(s) / (math.pi / 2))
+            speed = SPEED - (SPEED - CURVE_SPEED) * curve
+            speed *= max(0.0, math.cos(error)) ** 2 * (1 - 0.5 * deviation / MAX_DEVIATION)
+            turn = clamp(2 * max(speed, 0.2) * math.sin(error) / LOOKAHEAD, TURN_SPEED)
+            self.command(speed, turn)
+
+            progress = int(10 * s / route.length)
+            if progress != last_report:
+                last_report = progress
+                print(f"{10 * progress:3d} % of the route, {deviation:.2f} m from the line")
+        return "done"
+
+    def finish(self, goal, heading_goal, started):
+        """Walk slowly onto the goal position, then turn to the goal heading."""
+        while True:
+            if fallen(self.go2):
+                return "fallen"
+            if time() - started > TIMEOUT:
+                return "timeout"
+            x, y, heading = self.frame.pose()
+            dx, dy = goal[0] - x, goal[1] - y
+            distance = math.hypot(dx, dy)
+            if distance < FINISH_RADIUS:
+                break
+            error = wrap(math.atan2(dy, dx) - heading)
+            speed = min(CURVE_SPEED, distance) * max(0.0, math.cos(error)) ** 2
+            self.command(speed, clamp(1.5 * error, TURN_SPEED))
+        while True:
+            _, _, heading = self.frame.pose()
+            error = wrap(heading_goal - heading)
+            if abs(error) < FINISH_HEADING:
+                return "done"
+            self.command(0, clamp(1.2 * error, 0.5))
 
     def stop(self):
         """Slow down gradually until the robot stands still."""
@@ -173,6 +229,14 @@ class Walker:
 
 
 if __name__ == "__main__":
+    if not os.path.exists(ROUTE_FILE):
+        raise SystemExit("adl_route.json is missing: run  python3 code/plan_route.py  first.")
+    with open(ROUTE_FILE) as f:
+        plan = json.load(f)
+    route = Route(plan["path"])
+    start, start_heading = tuple(plan["start"]), plan["start_heading"]
+    print(f"Route: {route.length:.1f} m, start and finish at {start}")
+
     # "lo" for the simulation installed with install_mono.sh
     ChannelFactoryInitialize(0, "lo")
     go2 = Go2()
@@ -181,27 +245,23 @@ if __name__ == "__main__":
 
     go2.standup()
     print("Stood up")
-    frame = RoomFrame(go2)
+    frame = RoomFrame(go2, start, start_heading)
     walker = Walker(go2, frame)
 
-    result = "reached"
-    for number, waypoint in enumerate(WAYPOINTS, start=1):
-        result = walker.walk_to(waypoint)
-        x, y, _ = frame.pose()
-        if result == "fallen":
-            print(f"The robot fell over on the way to waypoint {number} {waypoint}, at ({x:.2f}, {y:.2f}). Stopping.")
-            break
-        if result == "timeout":
-            print(f"Stuck on the way to waypoint {number} {waypoint}, robot is at ({x:.2f}, {y:.2f}). Stopping.")
-            break
-        print(f"Reached waypoint {number}/{len(WAYPOINTS)} {waypoint}")
+    started = time()
+    result = walker.follow(route, started)
+    if result == "done":
+        result = walker.finish(start, start_heading, started)
 
     if result != "fallen":
         walker.stop()
         go2.move(0, 0, 0, 1)    # stand still for 1 s
-    if result == "reached":
-        x, y, _ = frame.pose()
-        print(f"Path finished at ({x:.2f}, {y:.2f})")
+    x, y, heading = frame.pose()
+    if result == "done":
+        print(f"Back at the start after {time() - started:.0f} s: ({x:.2f}, {y:.2f}), "
+              f"{math.degrees(wrap(heading - start_heading)):.0f} degrees from the start direction")
+    else:
+        print(f"Stopped ({result}) at ({x:.2f}, {y:.2f}).")
 
     go2.damp()
     print("Damp!")
